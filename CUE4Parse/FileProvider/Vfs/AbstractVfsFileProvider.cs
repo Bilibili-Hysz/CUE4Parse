@@ -569,14 +569,20 @@ namespace CUE4Parse.FileProvider.Vfs
             {
                 if (reader is not IoStoreReader { ContainerHeader: { StoreEntries.Length: > 0 } header } ioReader)
                     continue;
+
                 for (var i = 0; i < header.StoreEntries.Length; i++)
                 {
-                    if (header.StoreEntries[i].ImportedPackages.Contains(id) && ioReader.PackageIdIndex.TryGetValue(header.PackageIds[i], out var file))
+                    var imports = header.StoreEntries[i].ImportedPackages;
+                    if (imports.Length == 0)
+                        continue;
+
+                    if (FPackageId.IndexOf(imports, id) >= 0 && ioReader.PackageIdIndex.TryGetValue(header.PackageIds[i], out var file))
                     {
                         refList.Add(file);
                     }
                 }
             }
+
             return refList;
         }
 
@@ -588,7 +594,7 @@ namespace CUE4Parse.FileProvider.Vfs
                 if (reader is not IoStoreReader { ContainerHeader: { StoreEntries.Length: > 0 } header })
                     continue;
 
-                var idx = Array.IndexOf(header.PackageIds, packageId);
+                var idx = FPackageId.IndexOf(header.PackageIds, packageId);
                 if (idx != -1)
                 {
                     storeEntry = header.StoreEntries[idx];
@@ -610,7 +616,7 @@ namespace CUE4Parse.FileProvider.Vfs
                 if (reader is not IoStoreReader { ContainerHeader: { OptionalSegmentStoreEntries.Length: > 0 } header })
                     continue;
 
-                var idx = Array.IndexOf(header.OptionalSegmentPackageIds, packageId);
+                var idx = FPackageId.IndexOf(header.OptionalSegmentPackageIds, packageId);
                 if (idx != -1)
                 {
                     storeEntry = header.OptionalSegmentStoreEntries[idx];
