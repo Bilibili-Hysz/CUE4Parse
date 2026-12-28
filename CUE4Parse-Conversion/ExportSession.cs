@@ -42,7 +42,11 @@ public interface IExportSession
     PbrMaterialDto ResolveMaterial(UMaterialInterface material, EMaterialDepth? depth = null);
     IExportSession Add(UObject export);
     IExportSession Add(ExporterBase exporter);
+    [Obsolete("Use ResolveOutputPath(exporter, savePath, ext, nameSuffix) instead. This will be removed in the future.")]
     string ResolveOutputPath(string savePath, string ext, string? nameSuffix = null);
+    #pragma warning disable CS0618 // Fall back to the original overload for existing IExportSession implementations
+    string ResolveOutputPath(IExporter exporter, string savePath, string ext, string? nameSuffix = null) => ResolveOutputPath(savePath, ext, nameSuffix);
+    #pragma warning restore CS0618
 
     /// <summary>
     /// Optional host-provided format extension. FModel supplies one so the UEFormat
@@ -123,6 +127,19 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
     public ExportSessionCache Cache => _cache ?? throw new InvalidOperationException("Session is not currently running.");
 
     /// <summary>Whether the current run attaches materials into the exported files.</summary>
+    string IExportSession.ResolveOutputPath(IExporter exporter, string savePath, string ext, string? nameSuffix)
+    {
+        var directory = exporter switch
+        {
+            RawDataExporter or EmbeddedFilesExporter => Options.Directories.RawDataDirectory,
+            JsonPropertiesExporter => Options.Directories.PropertiesDirectory,
+            TextureExporter or SpriteExporter or FlipbookExporter => Options.Directories.TextureDirectory,
+            _ => Options.Directories.ModelDirectory
+        };
+
+        return ResolveOutputPath(savePath, ext, nameSuffix, directory);
+    }
+
     public bool AttachMaterials { get; private set; }
 
     public PbrMaterialDto ResolveMaterial(UMaterialInterface material, EMaterialDepth? depth = null)
@@ -404,10 +421,10 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         return _resourceManager.ResolveExportAsync(provider, packageFile, exportIndex, cancellationToken);
     }
 
-    internal string ResolveOutputPath(string savePath, string ext, string? nameSuffix = null)
+    internal string ResolveOutputPath(string savePath, string ext, string? nameSuffix = null, string? directory = null)
     {
         ThrowIfDisposed();
-        var root = BaseDirectory.FullName;
+        var root = directory == null ? BaseDirectory.FullName : Path.GetFullPath(directory);
         var fullPath = Path.GetFullPath(Path.Combine(root, savePath) + nameSuffix + (string.IsNullOrEmpty(ext) ? "" : "." + ext.ToLowerInvariant()));
         var prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
         if (!fullPath.StartsWith(prefix, StringComparison.Ordinal))

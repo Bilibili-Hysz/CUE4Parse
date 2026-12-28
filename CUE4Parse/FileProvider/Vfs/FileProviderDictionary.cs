@@ -12,10 +12,10 @@ namespace CUE4Parse.FileProvider.Vfs;
 
 public class FileProviderDictionary : IReadOnlyDictionary<string, GameFile>
 {
-    private readonly struct FFileIndex(long readOrder, IReadOnlyDictionary<string, GameFile> files, ulong[]? pathFilter)
+    private readonly struct FFileIndex(long readOrder, GameFileSet files, ulong[]? pathFilter)
     {
         public readonly long ReadOrder = readOrder;
-        public readonly IReadOnlyDictionary<string, GameFile> Files = files;
+        public readonly GameFileSet Files = files;
         private readonly ulong[]? _pathFilter = pathFilter;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -31,7 +31,10 @@ public class FileProviderDictionary : IReadOnlyDictionary<string, GameFile>
     public IReadOnlyDictionary<FPackageId, GameFile> ById => GetPackageIndex();
     public IReadOnlyDictionary<FPackageId, GameFile> OptionalById => GetOptionalSegmentPackageIndex();
 
+    private const string PathsBuiltMessage = GameFileSet.PathsBuiltMessage;
+
     private readonly KeyEnumerable _keys;
+    [Obsolete(PathsBuiltMessage)]
     public IEnumerable<string> Keys => _keys;
 
     private readonly ValueEnumerable _values;
@@ -153,71 +156,52 @@ public class FileProviderDictionary : IReadOnlyDictionary<string, GameFile>
         uptnls = uptnlList.AsReadOnly();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void AddFiles(IReadOnlyDictionary<string, GameFile> newFiles, long readOrder = 0,
-        IReadOnlyDictionary<FPackageId, GameFile>? packageFiles = null,
-        IReadOnlyDictionary<FPackageId, GameFile>? optionalSegmentPackageFiles = null)
-        => AddFiles(new FFileIndex(readOrder, newFiles, null), packageFiles, optionalSegmentPackageFiles);
-
-    public void AddMountedFiles(IReadOnlyDictionary<string, GameFile> files, long readOrder,
-        IReadOnlyDictionary<FPackageId, GameFile>? packageFiles,
-        IReadOnlyDictionary<FPackageId, GameFile>? optionalSegmentPackageFiles)
-        => AddFiles(new FFileIndex(readOrder, files, CreatePathFilter(files)), packageFiles, optionalSegmentPackageFiles);
-
-    private void AddFiles(FFileIndex index, IReadOnlyDictionary<FPackageId, GameFile>? packageFiles, IReadOnlyDictionary<FPackageId, GameFile>? optionalSegmentPackageFiles)
+    public void AddFiles(GameFileSet files, long readOrder = 0)
     {
-        var readOrder = index.ReadOrder;
-        var newFiles = index.Files;
-        if (packageFiles is null)
+        files.ShareFolders(); // for files named from their full path (loose files, custom readers), each with its own folder string
+
+        ConcurrentDictionary<FPackageId, GameFile>? packageIndex = null, optionalSegmentIndex = null;
+        foreach (var file in files.Values)
         {
-            ConcurrentDictionary<FPackageId, GameFile>? packageIndex = null;
-            foreach (var file in newFiles.Values)
-            {
-                // packages, their optional variant and their respective payloads share the same id
-                // only load the normal package in this dict for later use by IoPackage.ImportedPackages
-                if (file is FIoStoreEntry { IsPackageData: true, IsOptionalPackage: false } ioEntry)
-                {
-                    AddPackage(packageIndex ??= GetPackageIndex(), ioEntry.ChunkId.AsPackageId(), file, readOrder);
-                }
-            }
-        }
-        else
-        {
-            var packageIndex = GetPackageIndex();
-            foreach (var (packageId, file) in packageFiles)
-                AddPackage(packageIndex, packageId, file, readOrder);
+            // packages, their optional variant and their respective payloads share the same id,
+            // only the packages are indexed, for IoPackage.ImportedPackages
+            if (file is not FIoStoreEntry { IsPackageData: true } ioEntry)
+                continue;
+
+            // The multi output index is what UE uses to tell the save realms apart: a base realm chunk always
+            // has index 0 while a non-zero index is the optional segment UE loads on top of the package.
+            // An optional segment cooked with index 0 replaces the package, it must not shadow it.
+            var chunkId = ioEntry.ChunkId;
+            if (chunkId._chunkIndex != 0 || ioEntry.IsOptionalPackage)
+                AddPackage(optionalSegmentIndex ??= GetOptionalSegmentPackageIndex(), chunkId.AsPackageId(), file, readOrder);
+            else
+                AddPackage(packageIndex ??= GetPackageIndex(), chunkId.AsPackageId(), file, readOrder);
         }
 
+        var index = new FFileIndex(readOrder, files, CreatePathFilter(files));
         lock (_indicesBag)
         {
             _indicesBag.Add(index);
             _orderedIndices = null;
         }
-        Interlocked.Add(ref _count, CountVisible(newFiles));
-
-        if (optionalSegmentPackageFiles is { Count: > 0 })
-        {
-            var optionalSegmentIndex = GetOptionalSegmentPackageIndex();
-            foreach (var (packageId, file) in optionalSegmentPackageFiles)
-                AddPackage(optionalSegmentIndex, packageId, file, readOrder);
-        }
+        Interlocked.Add(ref _count, CountVisible(files));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong PathMask(int hash) => 1UL << (hash >>> 26);
 
-    private static ulong[]? CreatePathFilter(IReadOnlyDictionary<string, GameFile> files)
+    private static readonly GameFilePathComparer _pathHasher = GameFilePathComparer.OrdinalIgnoreCase;
+
+    private static ulong[]? CreatePathFilter(GameFileSet files)
     {
-        if (files is not Dictionary<string, GameFile> index || index.Count == 0)
-            return null;
-        if (index.Comparer != StringComparer.Ordinal && index.Comparer != StringComparer.OrdinalIgnoreCase)
+        if (files.Count == 0)
             return null;
 
         // Each path sets one bit, clear bit lets us skip this archive
-        var filter = new ulong[BitOperations.RoundUpToPowerOf2(((uint) index.Count + 7) / 8)];
-        foreach (var path in index.Keys)
+        var filter = new ulong[BitOperations.RoundUpToPowerOf2(((uint) files.Count + 7) / 8)];
+        foreach (var file in files.Values)
         {
-            var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(path);
+            var hash = _pathHasher.GetHashCode(file);
             filter[hash & (filter.Length - 1)] |= PathMask(hash);
         }
 
@@ -240,7 +224,7 @@ public class FileProviderDictionary : IReadOnlyDictionary<string, GameFile>
     /// Number of files that are actually listed. Files cooked as part of another file (see
     /// <see cref="GameFile.IsHidden"/>) stay resolvable by path but are not enumerated.
     /// </summary>
-    private static int CountVisible(IReadOnlyDictionary<string, GameFile> files)
+    private static int CountVisible(GameFileSet files)
     {
         return files.Values.Count(file => !file.IsHidden);
     }
@@ -264,7 +248,7 @@ public class FileProviderDictionary : IReadOnlyDictionary<string, GameFile>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGetValue(string key, [MaybeNullWhen(false)] out GameFile value)
     {
-        var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(key);
+        var hash = _pathHasher.GetHashCode(key.AsSpan());
         foreach (ref readonly var index in GetOrderedIndices().AsSpan())
         {
             if (index.MayContain(hash) && index.Files.TryGetValue(key, out value))
@@ -279,7 +263,7 @@ public class FileProviderDictionary : IReadOnlyDictionary<string, GameFile>
     public bool TryGetValues(string key, out List<GameFile> values)
     {
         values = [];
-        var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(key);
+        var hash = _pathHasher.GetHashCode(key.AsSpan());
         foreach (ref readonly var index in GetOrderedIndices().AsSpan())
         {
             if (index.MayContain(hash) && index.Files.TryGetValue(key, out var value))
@@ -292,9 +276,11 @@ public class FileProviderDictionary : IReadOnlyDictionary<string, GameFile>
 
     public GameFile this[string path] => TryGetValue(path, out var value) ? value : throw new KeyNotFoundException();
 
+    [Obsolete(PathsBuiltMessage)]
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public IEnumerator<KeyValuePair<string, GameFile>> GetEnumerator() => _indicesBag.OrderByDescending(index => index.ReadOrder).SelectMany(index => index.Files).Where(entry => !entry.Value.IsHidden).GetEnumerator();
 
+    [Obsolete(PathsBuiltMessage)]
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
