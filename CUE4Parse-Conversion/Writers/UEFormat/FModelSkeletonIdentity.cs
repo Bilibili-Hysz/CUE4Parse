@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using CUE4Parse.UE4.Assets.Exports.Animation;
+using CUE4Parse.UE4.Exceptions;
 using CUE4Parse.UE4.Objects.Core.Misc;
 
 namespace CUE4Parse_Conversion.Writers.UEFormat;
@@ -30,7 +31,9 @@ public sealed class FModelSkeletonIdentity
     public static FModelSkeletonIdentity FromSkeleton(USkeleton skeleton)
     {
         ArgumentNullException.ThrowIfNull(skeleton);
-        var bones = skeleton.ReferenceSkeleton.FinalRefBoneInfo;
+        var referenceSkeleton = skeleton.ReferenceSkeleton
+            ?? throw new ParserException($"Missing reference skeleton for {skeleton.Name}");
+        var bones = referenceSkeleton.FinalRefBoneInfo;
         return new FModelSkeletonIdentity(
             skeleton.GetPathName(),
             skeleton.Guid,

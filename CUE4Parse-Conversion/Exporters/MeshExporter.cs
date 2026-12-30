@@ -57,7 +57,7 @@ public abstract class MeshExporter<T>(T mesh) : ExporterBase(mesh) where T : UOb
         // The host extension is intentionally queried only for UEFormat.
         // ActorX, GLTF, USD and Alembic retain the official format switch unchanged.
         if (format == EMeshFormat.UEFormat &&
-            Session.Extension?.TryCreateMeshFormat(mesh, format, Session) is { } externalFormat)
+            Session.Extension?.TryCreateMeshFormat(Mesh, format, Session) is { } externalFormat)
             return externalFormat;
 
         return format switch
